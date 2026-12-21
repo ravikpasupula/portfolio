@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Why Successful Data Pipelines Can Still Produce Incorrect Data | Ravi Kumar Pasupula</title>
+<meta name="description" content="A SQL join doubles one sale and drops another. See why row counts and revenue totals still pass, and how to catch the error before publication.">
+<style>
+*{box-sizing:border-box}body{margin:0;color:#152a34;background:#fafbf9;font:1.1rem/1.7 system-ui,sans-serif}header,pre{background:#10232c;color:white}nav,article,footer{width:min(700px,90%);margin:auto}nav,footer{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1.4rem 0;font-size:1rem}nav a{color:#a8e5cb}a{color:#006f68;text-underline-offset:4px}h1,h2{line-height:1.14;letter-spacing:-.035em;text-wrap:balance}h1{font-size:clamp(2.15rem,5vw,3.4rem);margin:.5em 0}h2{margin-top:1.7em;font-size:1.65rem}.label{color:#006f68;text-transform:uppercase;letter-spacing:.12em;font-size:.8rem;font-weight:750;margin-top:3rem}.by,figcaption{color:#52646e;font-size:.96rem}.lead{font:1.4rem/1.5 Georgia,serif;margin-top:2rem}figure{margin:2rem 0}table{border-collapse:collapse;width:100%;font-size:clamp(.88rem,3vw,1rem);font-variant-numeric:tabular-nums}td,th{text-align:right;padding:.65rem .35rem;border-bottom:1px solid #cddbd7}th:first-child{text-align:left}thead,tfoot{background:#e0f1eb}figcaption{margin-top:.8rem}pre{padding:1.25rem;border-radius:12px;overflow:auto;font: .93rem/1.65 monospace}li{margin:.75rem 0}ul{padding-left:1.3rem}aside{border-left:4px solid #006f68;background:#e8f5ef;padding:1.2rem}footer{margin-top:3rem;border-top:1px solid #cddbd7}
+</style></head><body><header><nav><strong>Ravi Kumar Pasupula</strong><a href="./#articles">All articles</a></nav></header>
+<main><article><p class="label">Data engineering · Reliability</p>
+<h1>Why Successful Data Pipelines Can Still Produce Incorrect Data</h1>
+<p class="by">By Ravi Kumar Pasupula · <time datetime="2026-12-20">December 20, 2026</time> · 4 min read</p>
+<p class="lead">The pipeline finished on time. All three orders made it into the report, according to the row count. Revenue matched the source down to the dollar. So why did the West region lose an entire sale?</p>
+<p>When I review a reporting migration, one of the first questions I ask is, “What does one row represent?” The answer tells me what the pipeline must preserve. It also tells me which errors a perfectly balanced total can hide.</p>
+<h2>Two mistakes that cancel each other out</h2>
+<p>Consider a small, fictional sales report. Each completed order should appear once, assigned to the customer’s region on the order date. The source contains three orders. A separate table holds the history of customer regions.</p>
+<p>Order A belongs to a customer with two East records covering the same date. Order B belongs to a West customer whose history has a gap on that date. Order C has one valid match.</p>
+<p>An inner join returns every matching pair. That gives us two copies of A, no copy of B and one copy of C. By coincidence, A and B are both worth $100.</p>
+<figure><table><thead><tr><th scope="col">Order</th><th scope="col">Expected</th><th scope="col">Reported</th><th scope="col">Rows out</th></tr></thead>
+<tbody><tr><th scope="row">A · East</th><td>$100</td><td>$200</td><td>2</td></tr><tr><th scope="row">B · West</th><td>$100</td><td>$0</td><td>0</td></tr><tr><th scope="row">C · West</th><td>$150</td><td>$150</td><td>1</td></tr></tbody>
+<tfoot><tr><th scope="row">Total</th><td>$350</td><td>$350</td><td>3</td></tr></tfoot></table><figcaption>The report assigns $100 too much to East and $100 too little to West. Both the total revenue and the row count pass reconciliation.</figcaption></figure>
+<p>Imagine a regional manager using this report to decide where to put next month’s sales budget. The most important numbers for that decision are the two numbers we never checked.</p>
+<h2>Test the rule at the point where it can break</h2>
+<p>I’d start with the completed orders and count how many history records match each one. This Spark SQL example assumes a unique, non-null order ID and a non-null history ID. Each region record is valid from its start date up to, but excluding, its end date. A null end date means the record is still open.</p>
+<pre tabindex="0" aria-label="Spark SQL check for missing or overlapping region records"><code>SELECT o.order_id,
+       COUNT(h.history_id) AS region_matches
+FROM completed_orders AS o
+LEFT JOIN customer_region_history AS h
+  ON o.customer_id = h.customer_id
+ AND o.order_date &gt;= h.valid_from
+ AND (o.order_date &lt; h.valid_to
+      OR h.valid_to IS NULL)
+GROUP BY o.order_id
+HAVING COUNT(h.history_id) &lt;&gt; 1;</code></pre>
+<p>The result is two exceptions. A has two matches and B has zero. The left join keeps B visible. Counting the history ID matters because <code>COUNT(*)</code> would count B’s unmatched row as one and let it pass. Moving the date conditions into a <code>WHERE</code> clause could remove B from the check altogether.</p>
+<p>It’s tempting to keep the latest record for A and label B “Unknown.” That makes the report easier to produce. It also makes a business decision about which region gets credit. I’d ask the owner of that metric to define the rule before putting either fallback into production.</p>
+<h2>What I’d check before publishing</h2>
+<p>For a report that drives regional decisions, I’d stage the new output and run three checks before replacing the last trusted version.</p>
+<ul><li><strong>Check identity.</strong> Compare the expected order IDs with the output in both directions. Check each ID’s frequency separately, since a set comparison alone misses duplicates.</li>
+<li><strong>Check attribution.</strong> Test orders on the day a customer changes regions. Use examples with known answers from an independent source. A single match can still point to the wrong region.</li>
+<li><strong>Check the decision.</strong> Reconcile revenue by region and day against an independent control where one exists. Reusing the same faulty join to calculate the control would reproduce the error.</li></ul>
+<p>If a required check fails, hold the new report, show the last successful refresh time and route the affected order IDs to the data owner. That way, anyone relying on yesterday’s numbers can see how old they are.</p>
+<h2>What changes when AI proposes the fix?</h2>
+<p>This question led me to build AutoHeal-DE, an independent research prototype for Spark SQL and PySpark. A repair agent could change the inner join to a left join and bring B back into view. A would still appear twice, and B would still lack a region. What evidence should allow that change to go live?</p>
+<p>In my synthetic pilot, model-assisted and deterministic repairs achieved the same correct recovery rate on the transformation faults tested. In separate tests, validation rejected deliberately incorrect proposals. Those experiments were limited to controlled examples. They leave open how well the checks would handle unfamiliar production failures.</p>
+<aside><strong>One test to try on your next pipeline</strong><br>In a test dataset, duplicate one order and remove another of equal value. Run your normal release checks. If they all pass, you’ve found a specific business rule worth adding before the next deployment.</aside>
+</article></main><footer><a href="./#research">Explore AutoHeal-DE research</a><a href="./">Back to portfolio</a></footer></body></html>
